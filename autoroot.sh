@@ -9,6 +9,10 @@ set -e
 
 SCRIPT_DIR="${SCRIPT_DIR:-$(dirname -- "${0}")}"
 DEBUG="${DEBUG:-}"
+# Node binary / palmbus.js used by the luna_pub_call() fallback (see below).
+# Overridable for testing; empty NODE_BIN means "find node in PATH".
+NODE_BIN="${NODE_BIN:-}"
+PALMBUS_JS="${PALMBUS_JS:-/usr/lib/nodejs/palmbus.js}"
 IPK_SRC="${IPK_SRC:-"${SCRIPT_DIR}/hbchannel.ipk"}"
 IPK_URL='https://github.com/webosbrew/webos-homebrew-channel/releases/download/v0.7.3/org.webosbrew.hbchannel_0.7.3_all.ipk'
 SCRIPT_NAME='mvpd-autoroot'
@@ -439,6 +443,62 @@ check_luna_return() {
     echo "${1}" | grep -q -e '[,{]\s*"returnValue":\s*true\s*[,}]'
 }
 
+# luna_pub_call <luna:// uri> <JSON payload>
+# Prints the JSON response. Tries luna-send-pub first, which works on
+# webOS <= 3.4.2. On some webOS 3.4.3 units the Developer Mode SSH
+# session is jailed away from the LS2 system bus, so luna-send-pub
+# returns no output at all for every service (#8, and LH600T in #9).
+# Node + /usr/lib/nodejs/palmbus.js can still reach the bus from that
+# jail (#10), so when luna-send-pub gives no usable reply, retry the
+# same call via palmbus.js. URI/payload are passed through the
+# environment so backticks and quotes in the payload survive intact.
+luna_pub_call() {
+    _lpc_uri="${1}"
+    _lpc_payload="${2}"
+    _lpc_out="$(luna-send-pub -n 1 "${_lpc_uri}" "${_lpc_payload}")"
+
+    if check_luna_return "${_lpc_out}"; then
+        echo "${_lpc_out}"
+        return 0
+    fi
+
+    if [ -z "${NODE_BIN}" ] && command -v node >/dev/null 2>&1; then
+        NODE_BIN='node'
+    fi
+
+    if [ -n "${NODE_BIN}" ] && [ -f "${PALMBUS_JS}" ]; then
+        debug "luna-send-pub unusable for ${_lpc_uri} (result: '${_lpc_out}'); falling back to palmbus"
+        _lpc_out="$(MVPD_LUNA_URI="${_lpc_uri}" MVPD_LUNA_PAYLOAD="${_lpc_payload}" MVPD_PALMBUS_JS="${PALMBUS_JS}" "${NODE_BIN}" -e '
+var Palmbus = require(process.env.MVPD_PALMBUS_JS);
+if (Palmbus.Palmbus) Palmbus = Palmbus.Palmbus;
+var bus = new Palmbus();
+var finished = false;
+function finish(resp) {
+    if (finished) return;
+    finished = true;
+    console.log(typeof resp === "string" ? resp : JSON.stringify(resp || {}));
+    process.exit(0);
+}
+setTimeout(function() {
+    finish({returnValue: false, errorText: "palmbus call timed out"});
+}, 10000);
+try {
+    bus.call(process.env.MVPD_LUNA_URI, process.env.MVPD_LUNA_PAYLOAD, function(resp, err) {
+        if (resp instanceof Error) {
+            finish(err || {returnValue: false, errorText: String(resp)});
+        } else {
+            finish(resp);
+        }
+    });
+} catch (e) {
+    finish({returnValue: false, errorText: String(e)});
+}
+')"
+    fi
+
+    echo "${_lpc_out}"
+}
+
 # Runs as root
 payload() {
     if [ -n "${tempdir}" ]; then
@@ -618,7 +678,7 @@ chmod '0755' -- "${payload_script}"
 mvpd_payload="$(printf '{"appId":"`sh %s`"}' "${payload_uninterp}")"
 
 add_mvpd_out=''
-add_mvpd_out="$(luna-send-pub -n 1 'luna://com.webos.service.mvpd/vendor/addMvpd' "${mvpd_payload}")"
+add_mvpd_out="$(luna_pub_call 'luna://com.webos.service.mvpd/vendor/addMvpd' "${mvpd_payload}")"
 
 if ! check_luna_return "${add_mvpd_out}"; then
     error "/addMvpd failed"
@@ -665,11 +725,11 @@ echo "Payload log:"
 tail -f -- "${payload_logfile}" &
 
 remove_mvpd_out=''
-remove_mvpd_out="$(luna-send-pub -n 1 'luna://com.webos.service.mvpd/vendor/removeMvpd' "${mvpd_payload}")"
+remove_mvpd_out="$(luna_pub_call 'luna://com.webos.service.mvpd/vendor/removeMvpd' "${mvpd_payload}")"
 
-if ! check_luna_return "${add_mvpd_out}"; then
+if ! check_luna_return "${remove_mvpd_out}"; then
     error "/removeMvpd failed"
-    log "/removeMvpd result: '${add_mvpd_out}'"
+    log "/removeMvpd result: '${remove_mvpd_out}'"
     exit 1
 fi
 
