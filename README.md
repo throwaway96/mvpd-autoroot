@@ -2,7 +2,8 @@
 
 This is a tool to root and automatically install
 [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel) on
-LG TVs with webOS 1 through 3.4.2. It uses a vulnerability in `mvpd-service`.
+LG TVs with webOS 1 through 3.4.2, and some webOS 3.4.3 firmware (see
+Troubleshooting). It uses a vulnerability in `mvpd-service`.
 
 As far as I know, the vulnerable service is not present in webOS 3.5 and newer.
 For those versions, try
@@ -56,6 +57,18 @@ Channel, reboot the TV. Make sure Quick Start+ is disabled.
 
 If you get an error installing the IPK (e.g., `errorCode` -5), make sure your
 TV's date is set to something reasonably accurate.
+
+On webOS 3.4.3 the Developer Mode SSH session may be jailed away from the
+LS2 system bus, so `luna-send-pub` returns no output for every service
+(#8, #9). In that case the script automatically retries the
+`addMvpd`/`removeMvpd` calls through Node and `/usr/lib/nodejs/palmbus.js`,
+which can still reach the bus from the jail (#10). The Node binary and
+palmbus.js path can be overridden with the `NODE_BIN` and `PALMBUS_JS`
+environment variables (mainly for testing).
+
+Note that a `/` inside the MVPD `appId` makes directory creation fail
+(`MVPD_ERROR_MKDIR`/`MVPD_ERROR_RMDIR`); that alone does not mean the
+vulnerability is patched (#9, #10).
 
 ## Support
 
